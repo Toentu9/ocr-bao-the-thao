@@ -337,18 +337,36 @@ _SURNAME_ONLY_TOKENS = {
 
 _PERSON_GROUP_KEYS = ("athletes", "coaches", "opponents")
 
-# Giải đấu / nội dung thi đấu phổ biến mà bộ nhận diện gốc chưa phủ
+# Giải đấu / nội dung thi đấu phổ biến mà bộ nhận diện gốc chưa phủ.
+# Mẫu chạy trên chuỗi đã bỏ dấu + chữ thường (cùng độ dài với bản gốc) nên chịu được lỗi dấu và nhầm l/I/1 của OCR.
 _EXTRA_TOURNAMENT_RES = [
     re.compile(
-        r"\bĐại\s+hội\s+Thể\s+thao\s+(?:toàn\s+quốc|sinh\s+viên|học\s+sinh)(?:\s+lần\s+thứ\s+(?:[IVXLC]+|\d{1,2}))?",
-        re.IGNORECASE,
+        r"\bdai\s+hoi\s+the\s+thao\s+(?:toan\s+quoc|sinh\s+vien|hoc\s+sinh)"
+        r"(?:\s+[li1]an\s+thu\s+(?:[ivxlc]+|\d{1,2}))?"
     ),
-    re.compile(r"\bHội\s+khỏe\s+Phù\s+Đổng(?:\s+toàn\s+quốc)?(?:\s+lần\s+thứ\s+(?:[IVXLC]+|\d{1,2}))?", re.IGNORECASE),
+    re.compile(r"\bhoi\s+khoe\s+phu\s+dong(?:\s+toan\s+quoc)?(?:\s+[li1]an\s+thu\s+(?:[ivxlc]+|\d{1,2}))?"),
 ]
 _EXTRA_EVENT_RES = [
-    re.compile(r"\b[Pp]ool\s+\d{1,2}\s+bi(?:\s+(?:đơn|đôi|đồng\s+đội))?(?:\s+(?:nam|nữ))?\b"),
-    re.compile(r"\b[Cc]arom\s+\d\s+băng(?:\s+(?:đơn|đôi|đồng\s+đội))?(?:\s+(?:nam|nữ))?\b"),
+    re.compile(r"\bpool\s+\d{1,2}\s+bi(?:\s+(?:don|doi|dong\s+doi))?(?:\s+(?:nam|nu))?\b"),
+    re.compile(r"\bcarom\s+\d\s+bang(?:\s+(?:don|doi|dong\s+doi))?(?:\s+(?:nam|nu))?\b"),
 ]
+
+
+def _fold_same_len(text: str) -> str:
+    """Bỏ dấu + chữ thường nhưng giữ NGUYÊN độ dài chuỗi (để cắt đúng đoạn từ văn bản gốc)."""
+    out = []
+    for ch in unicodedata.normalize("NFC", text):
+        if ch in "đĐ":
+            out.append("d")
+            continue
+        d = unicodedata.normalize("NFD", ch)
+        out.append((d[0] if d else ch).lower())
+    return "".join(out)
+
+
+def is_venue_phrase(phrase: str, source_text: str) -> bool:
+    """Bản công khai của _is_venue_phrase để app.py dùng lọc địa điểm."""
+    return _is_venue_phrase(phrase, source_text)
 
 
 def _is_venue_phrase(phrase: str, source_text: str) -> bool:
@@ -401,13 +419,16 @@ def sanitize_keyword_groups(kw_groups: dict, source_text: str) -> dict:
             kept.append(v)
         out[key] = kept
 
+    folded = _fold_same_len(text)
+
     def _merge(key: str, patterns: list) -> None:
         existing = out.get(key) if isinstance(out.get(key), list) else []
         seen = {" ".join(_norm_tokens(x)) for x in existing}
         added = []
         for pat in patterns:
-            for m in pat.finditer(text):
-                phrase = " ".join(m.group(0).split()).strip(" ,.;:()")
+            for m in pat.finditer(folded):
+                phrase = " ".join(text[m.start():m.end()].split()).strip(" ,.;:()")
+                phrase = re.sub(r"\bIần\b", "lần", phrase)  # OCR hay đọc 'l' thành 'I'
                 norm = " ".join(_norm_tokens(phrase))
                 if phrase and norm not in seen:
                     seen.add(norm)
