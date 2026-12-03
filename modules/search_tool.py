@@ -66,7 +66,14 @@ _ANCHOR_HINTS = (
     "world", "euro", "aff", "avc", "para", "championship", "giai", "vo dich",
     "chung ket", "ban ket", "tuyen", "doi tuyen", "bong da", "bong chuyen",
     "boi loi", "co vua", "cau long", "billiards", "pool", "dien kinh",
+    "dai hoi", "toan quoc", "snooker", "carom",
 )
+
+# Từ khóa quá chung chung: khớp được không có nghĩa là bài liên quan
+_GENERIC_KEYWORD_NORMS = {
+    "vo dich", "thang", "thua", "chien thang", "that bai", "giai dau", "the thao", "doi tuyen",
+    "hlv", "vdv", "viet nam", "tran dau", "bat ngo", "thanh tich", "huy chuong",
+}
 
 _KNOWN_SINGLE_LATIN = {
     "kazakhstan", "indonesia", "thailand", "malaysia", "singapore", "campuchia",
@@ -183,6 +190,20 @@ def _is_likely_ocr_outlier(kw: str) -> bool:
     if len(w) <= 2 or w.isupper() or any(ch.isdigit() for ch in w) or norm != w.lower():
         return False
     return norm not in _KNOWN_SINGLE_LATIN
+
+
+def _keyword_weight(kw: str) -> float:
+    """Trọng số quan trọng của từ khóa khi xếp hạng: tên VĐV/HLV > giải đấu/môn > từ thường > từ chung chung/ngày tháng."""
+    norm = " ".join(_norm_tokens(kw))
+    if re.match(r"^(?:ngay|thang|nam)\b", norm) or re.fullmatch(r"[\d\s]+", norm or ""):
+        return 0.3
+    if norm in _GENERIC_KEYWORD_NORMS:
+        return 0.5
+    if _is_person_entity(kw):
+        return 3.0
+    if _is_anchor_keyword(kw):
+        return 1.6
+    return 1.0
 
 
 def _keyword_matches_text(kw: str, norm_text: str, text_tokens: set[str]) -> bool:
@@ -469,6 +490,7 @@ def search_related_articles(
                 matched_kws.append(kw)
                 text_match_count += 1
 
+        text_verified = set(matched_kws)
         if text_match_count >= 1:
             for kw in selected_kws:
                 if kw not in matched_kws and kw in m["query_hits"]:
@@ -477,9 +499,15 @@ def search_related_articles(
         if not matched_kws and not m["is_direct"]:
             continue
 
-        person_bonus = sum(1 for k in matched_kws if _is_person_entity(k)) * 0.45
+        # Từ khóa chỉ được suy ra từ truy vấn (không thấy trong tiêu đề/trích đoạn) tính 70% trọng số
+        weights = {k: _keyword_weight(k) * (1.0 if k in text_verified else 0.7) for k in matched_kws}
+        weighted_hits = sum(weights.values())
+        person_hit = any(_is_person_entity(k) for k in matched_kws)
+        anchor_hit = any(_keyword_weight(k) == 1.6 for k in matched_kws)
+        # Bài khớp ĐỒNG THỜI tên VĐV và giải đấu/môn là bài đúng sự kiện nhất
+        synergy_bonus = 1.5 if (person_hit and anchor_hit) else 0.0
         direct_bonus = 10.0 if m["is_direct"] else 0.0
-        final_score = (len(matched_kws) * 2.0) + (text_match_count * 0.6) + person_bonus + m["rrf_score"] + direct_bonus
+        final_score = weighted_hits * 1.5 + synergy_bonus + m["rrf_score"] + direct_bonus
 
         scored_results.append({
             "title": m["title"],
@@ -490,14 +518,17 @@ def search_related_articles(
             "match_count": len(matched_kws),
             "total_keywords": total_kws,
             "_score": final_score,
+            "_has_person": person_hit,
         })
 
-    scored_results.sort(key=lambda x: (x["match_count"], x["_score"]), reverse=True)
+    # Xếp theo điểm trọng số (từ khóa quan trọng nặng hơn từ chung chung), không chỉ đếm số từ khóa khớp
+    scored_results.sort(key=lambda x: x["_score"], reverse=True)
 
     # Ưu tiên giữ các bài khớp >= 2 từ khóa khi đã đủ số lượng, tránh bài lạc đề khớp 1 từ chung chung
-    strong = [r for r in scored_results if r["match_count"] >= 2]
+    strong = [r for r in scored_results if r["match_count"] >= 2 or r["_has_person"]]
     final_list = (strong if len(strong) >= min(4, max_results) else scored_results)[:max_results]
     for r in final_list:
         r.pop("_score", None)
+        r.pop("_has_person", None)
 
     return selected_kws, final_list
