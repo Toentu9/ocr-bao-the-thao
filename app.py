@@ -210,7 +210,7 @@ def warmup_models() -> bool:
 
 
 @st.cache_data(show_spinner=False)
-def process_uploaded_image(img_bytes: bytes, pipeline_version: str = "v7") -> dict:
+def process_uploaded_image(img_bytes: bytes, pipeline_version: str = "v8") -> dict:
     """Xử lý trọn gói ảnh đầu vào: hiệu chỉnh ngầm -> OCR -> tách ảnh minh họa -> lọc nhiễu -> chọn 5 từ khóa ưu tiên."""
     with tempfile.NamedTemporaryFile(delete=False, suffix=".jpg") as tmp:
         tmp.write(img_bytes)
@@ -342,7 +342,7 @@ if uploaded_file is not None:
 
     with col2:
         with st.spinner("Đang nhận dạng văn bản và phân tích bài báo..."):
-            data = process_uploaded_image(uploaded_file.getvalue(), pipeline_version="v7")
+            data = process_uploaded_image(uploaded_file.getvalue(), pipeline_version="v8")
 
         raw_text = data["raw_text"]
         st.subheader("2. Văn bản và hình ảnh trích xuất")
