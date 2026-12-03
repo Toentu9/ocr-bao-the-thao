@@ -21,6 +21,7 @@ from modules.text_postprocess import (
     refine_keyword_groups,
     sanitize_keyword_groups,
     drop_venue_keywords,
+    is_venue_phrase,
 )
 from modules.search_tool import search_related_articles
 
@@ -103,9 +104,14 @@ def _is_fragment_kw(kw: str) -> bool:
     words = str(kw or "").split()
     if not words:
         return True
-    if _norm_kw_key(words[0]) in _DANGLING_EDGE_WORDS or _norm_kw_key(words[-1]) in _DANGLING_EDGE_WORDS:
+    # OCR hay đọc 'l' thành 'I' ('Iần') nên sửa lại trước khi so với danh sách từ nối
+    fixed = [re.sub(r"^I(?=[a-zà-ỹ])", "l", w) for w in words]
+    if _norm_kw_key(fixed[0]) in _DANGLING_EDGE_WORDS or _norm_kw_key(fixed[-1]) in _DANGLING_EDGE_WORDS:
         return True
-    if len(words) >= 3 and not any(w[0].isupper() or any(c.isdigit() for c in w) for w in words):
+    # Từ ngắn bắt đầu bằng 'I' hoa mà phần sau là chữ thường ('Iần') là lỗi OCR chứ không phải tên riêng
+    def _is_real_cap(w: str) -> bool:
+        return w[0].isupper() and not re.fullmatch(r"I[a-zà-ỹ]{1,3}", w)
+    if len(words) >= 3 and not any(_is_real_cap(w) or any(c.isdigit() for c in w) for w in words):
         return True
     return False
 
@@ -121,7 +127,14 @@ def _is_date_kw(kw: str) -> bool:
 def _fallback_terms_from_text(source_text: str) -> list[str]:
     """Phương án cuối: cụm tên riêng viết hoa, rồi các từ dài xuất hiện nhiều nhất trong văn bản."""
     text = unicodedata.normalize("NFC", source_text or "")
-    caps = re.findall(r"[A-ZĐ][\w]+(?:\s+[A-ZĐ][\w]+){1,3}", text)
+    caps = []
+    for phrase in re.findall(r"[A-ZĐ][\w]+(?:[ \t]+[A-ZĐ][\w]+){1,3}", text):
+        words = phrase.split()
+        # Cắt bỏ từ mở đầu câu kế tiếp bị dính vào ('Việt Nam Ngay' -> 'Việt Nam')
+        while words and _norm_kw_key(words[-1]) in ("ngay", "thang", "nam") and len(words) > 1 and _norm_kw_key(words[-1]) != "nam":
+            words.pop()
+        if len(words) >= 2:
+            caps.append(" ".join(words))
     words = [w for w in re.findall(r"[\w]{5,}", text.lower()) if not w.isdigit()]
     freq = sorted(set(words), key=lambda w: (-words.count(w), w))
     return caps + freq
@@ -150,6 +163,8 @@ def select_priority_keywords(
         if not allow_weak and (_is_generic_kw(val) or _is_date_kw(val)):
             return False
         if check_fragment and _is_fragment_kw(val):
+            return False
+        if source_text and is_venue_phrase(val, source_text):
             return False
         selected.append(val)
         return True
@@ -191,13 +206,13 @@ def select_priority_keywords(
         for term in _fallback_terms_from_text(source_text):
             if len(selected) >= top_n:
                 break
-            _try_add(term)
+            _try_add(term, check_fragment=True)
     if len(selected) < top_n:
         weak_pool = list(keywords or []) + [x for k in (*PRIORITY_GROUP_ORDER, "times") for x in _get(k)]
         for kw in weak_pool:
             if len(selected) >= top_n:
                 break
-            _try_add(kw, allow_weak=True)
+            _try_add(kw, allow_weak=True, check_fragment=True)
 
     return selected[:top_n]
 
@@ -371,3 +386,4 @@ if uploaded_file is not None:
 
                 st.subheader("4. Bài báo liên quan (Ưu tiên bài sát nội dung nhất)")
                 _render_search_results(results)
+                st.caption("Phiên bản pipeline: v8")
