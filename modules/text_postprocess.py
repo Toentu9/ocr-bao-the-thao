@@ -312,3 +312,108 @@ def refine_keyword_groups(kw_groups: dict, source_text: str) -> dict:
     for k, vals in kw_groups.items():
         out[k] = refine_keywords(vals, source_text) if isinstance(vals, list) else vals
     return out
+
+# =============================================================================
+# LỌC ĐỊA ĐIỂM / TÊN MÔN BỊ NHẬN NHẦM THÀNH TÊN NGƯỜI & BỔ SUNG GIẢI ĐẤU, NỘI DUNG THI ĐẤU
+# =============================================================================
+# Cụm chỉ địa điểm đứng ngay trước tên (vd: "Nhà thi đấu Nguyễn Du", "Sân vận động Mỹ Đình")
+_VENUE_CUE_BEFORE_RE = re.compile(
+    rf"(?:nhà\s+thi\s+đấu|nhà\s+thể\s+thao|nhà\s+văn\s+hóa|sân\s+vận\s+động|sân|cung\s+(?:thể\s+thao|thi\s+đấu|văn\s+hóa)|"
+    rf"trung\s+tâm|trường|đường|phố|khách\s+sạn|công\s+viên|quận|huyện|phường)"
+    rf"(?:\s+(?:thi\s+đấu|thể\s+thao|thể\s+dục\s+thể\s+thao|huấn\s+luyện|tập\s+luyện|vận\s+động))?\s*$",
+    re.IGNORECASE,
+)
+
+# Từ chỉ tên môn/bộ môn: cụm chỉ gồm các từ này thì là môn thể thao chứ không phải tên người
+_SPORT_ONLY_TOKENS = {
+    "billiards", "billiard", "snooker", "pool", "carom", "bida", "tennis", "golf", "pickleball",
+    "bong", "chuyen", "da", "ro", "ban", "vua", "boi", "loi", "dien", "kinh", "cau", "long",
+}
+
+_SURNAME_ONLY_TOKENS = {
+    "nguyen", "tran", "le", "pham", "hoang", "huynh", "phan", "vu", "vo", "dang", "bui", "do",
+    "ho", "ngo", "duong", "ly", "trinh", "dinh", "dao", "doan", "truong", "cao", "mai", "luong",
+}
+
+_PERSON_GROUP_KEYS = ("athletes", "coaches", "opponents")
+
+# Giải đấu / nội dung thi đấu phổ biến mà bộ nhận diện gốc chưa phủ
+_EXTRA_TOURNAMENT_RES = [
+    re.compile(
+        r"\bĐại\s+hội\s+Thể\s+thao\s+(?:toàn\s+quốc|sinh\s+viên|học\s+sinh)(?:\s+lần\s+thứ\s+(?:[IVXLC]+|\d{1,2}))?",
+        re.IGNORECASE,
+    ),
+    re.compile(r"\bHội\s+khỏe\s+Phù\s+Đổng(?:\s+toàn\s+quốc)?(?:\s+lần\s+thứ\s+(?:[IVXLC]+|\d{1,2}))?", re.IGNORECASE),
+]
+_EXTRA_EVENT_RES = [
+    re.compile(r"\b[Pp]ool\s+\d{1,2}\s+bi(?:\s+(?:đơn|đôi|đồng\s+đội))?(?:\s+(?:nam|nữ))?\b"),
+    re.compile(r"\b[Cc]arom\s+\d\s+băng(?:\s+(?:đơn|đôi|đồng\s+đội))?(?:\s+(?:nam|nữ))?\b"),
+]
+
+
+def _is_venue_phrase(phrase: str, source_text: str) -> bool:
+    """True nếu MỌI lần cụm này xuất hiện trong văn bản đều đứng ngay sau chức danh địa điểm."""
+    phrase = " ".join(str(phrase or "").split())
+    if not phrase or not source_text:
+        return False
+    text = unicodedata.normalize("NFC", source_text)
+    occurrences = [m.start() for m in re.finditer(re.escape(phrase), text, flags=re.IGNORECASE)]
+    if not occurrences:
+        return False
+    for pos in occurrences:
+        before = text[max(0, pos - 40):pos]
+        if not _VENUE_CUE_BEFORE_RE.search(before):
+            return False
+    return True
+
+
+def _is_sport_name_only(phrase: str) -> bool:
+    toks = _norm_tokens(phrase)
+    return bool(toks) and all(t in _SPORT_ONLY_TOKENS for t in toks)
+
+
+def drop_venue_keywords(keywords: list[str], source_text: str) -> list[str]:
+    """Bỏ khỏi danh sách phẳng các từ khóa thực chất là địa điểm (vd: 'Nguyễn Du' sau 'Nhà thi đấu')."""
+    return [k for k in (keywords or []) if not _is_venue_phrase(k, source_text)]
+
+
+def sanitize_keyword_groups(kw_groups: dict, source_text: str) -> dict:
+    """
+    - Bỏ khỏi nhóm VĐV/HLV/Đối thủ: địa điểm ('Nhà thi đấu Nguyễn Du'), tên môn ('Billiards'), họ đứng một mình ('Nguyễn').
+    - Bổ sung giải đấu (Đại hội Thể thao toàn quốc lần thứ X...) và nội dung thi đấu (pool 9 bi đơn nam...).
+    """
+    if not isinstance(kw_groups, dict):
+        return {}
+    out = {k: (list(v) if isinstance(v, list) else v) for k, v in kw_groups.items()}
+    text = unicodedata.normalize("NFC", source_text or "")
+
+    for key in _PERSON_GROUP_KEYS:
+        vals = out.get(key)
+        if not isinstance(vals, list):
+            continue
+        kept = []
+        for v in vals:
+            toks = _norm_tokens(v)
+            if _is_venue_phrase(v, text) or _is_sport_name_only(v):
+                continue
+            if len(toks) == 1 and toks[0] in _SURNAME_ONLY_TOKENS:
+                continue
+            kept.append(v)
+        out[key] = kept
+
+    def _merge(key: str, patterns: list) -> None:
+        existing = out.get(key) if isinstance(out.get(key), list) else []
+        seen = {" ".join(_norm_tokens(x)) for x in existing}
+        added = []
+        for pat in patterns:
+            for m in pat.finditer(text):
+                phrase = " ".join(m.group(0).split()).strip(" ,.;:()")
+                norm = " ".join(_norm_tokens(phrase))
+                if phrase and norm not in seen:
+                    seen.add(norm)
+                    added.append(phrase)
+        out[key] = sorted(added, key=len, reverse=True) + existing
+
+    _merge("tournaments", _EXTRA_TOURNAMENT_RES)
+    _merge("sports", _EXTRA_EVENT_RES)
+    return out
