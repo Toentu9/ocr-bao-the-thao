@@ -88,6 +88,28 @@ def _is_duplicate_kw(cand: str, chosen: list[str]) -> bool:
     return False
 
 
+_DANGLING_EDGE_WORDS = {
+    "lan", "thu", "cua", "va", "o", "tai", "trong", "voi", "cho", "la", "da", "cac", "nhung",
+    "mot", "co", "duoc", "de", "khi", "sau", "truoc", "den", "tu", "ve", "nhu", "nay", "do",
+}
+
+
+def _is_fragment_kw(kw: str) -> bool:
+    """
+    Nhận diện cụm YAKE! bị cắt giữa câu (vd: 'thao toàn quốc lần', 'tiên nội dùng pool'):
+    - bắt đầu/kết thúc bằng từ nối (lần, thứ, của, và, tại...), hoặc
+    - từ 3 từ trở lên mà toàn chữ thường, không có chữ hoa/số nào (không phải tên riêng hay nội dung thi đấu).
+    """
+    words = str(kw or "").split()
+    if not words:
+        return True
+    if _norm_kw_key(words[0]) in _DANGLING_EDGE_WORDS or _norm_kw_key(words[-1]) in _DANGLING_EDGE_WORDS:
+        return True
+    if len(words) >= 3 and not any(w[0].isupper() or any(c.isdigit() for c in w) for w in words):
+        return True
+    return False
+
+
 def _is_generic_kw(kw: str) -> bool:
     return _norm_kw_key(kw) in GENERIC_KEYWORDS
 
@@ -121,11 +143,13 @@ def select_priority_keywords(
     """
     selected: list[str] = []
 
-    def _try_add(item: str, allow_weak: bool = False) -> bool:
+    def _try_add(item: str, allow_weak: bool = False, check_fragment: bool = False) -> bool:
         val = " ".join(str(item or "").split()).strip()
         if not val or _is_duplicate_kw(val, selected):
             return False
         if not allow_weak and (_is_generic_kw(val) or _is_date_kw(val)):
+            return False
+        if check_fragment and _is_fragment_kw(val):
             return False
         selected.append(val)
         return True
@@ -160,7 +184,7 @@ def select_priority_keywords(
     for kw in (keywords or []):
         if len(selected) >= top_n:
             break
-        _try_add(kw)
+        _try_add(kw, check_fragment=True)
 
     # Vòng 4: Đảm bảo đủ top_n - lấy tên riêng/từ nổi bật từ văn bản gốc, cuối cùng mới nới lỏng bộ lọc chung chung/ngày tháng
     if len(selected) < top_n:
@@ -210,8 +234,8 @@ def process_uploaded_image(img_bytes: bytes, pipeline_version: str = "v7") -> di
         raw_groups = extract_keyword_groups(cleaned_text, parsed=parsed)
 
         ref_source = (parsed.get("clean_body") or cleaned_text).strip()
-        refined_keywords = drop_venue_keywords(refine_keywords(raw_keywords, ref_source), ref_source)
-        refined_groups = sanitize_keyword_groups(refine_keyword_groups(raw_groups, ref_source), ref_source)
+        refined_keywords = drop_venue_keywords(refine_keywords(raw_keywords, ref_source), cleaned_text)
+        refined_groups = sanitize_keyword_groups(refine_keyword_groups(raw_groups, ref_source), cleaned_text)
         top_keywords = select_priority_keywords(
             refined_keywords, refined_groups, top_n=DEFAULT_NUM_KEYWORDS, source_text=ref_source
         )
@@ -345,5 +369,5 @@ if uploaded_file is not None:
                         direct_source=parsed["url_info"],
                     )
 
-                st.subheader("4. Bài báo liên quan (Ưu tiên khớp nhiều từ khóa nhất)")
+                st.subheader("4. Bài báo liên quan (Ưu tiên bài sát nội dung nhất)")
                 _render_search_results(results)
