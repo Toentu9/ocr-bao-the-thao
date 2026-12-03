@@ -9,6 +9,7 @@ import streamlit as st
 warnings.filterwarnings("ignore", message=".*pin_memory.*")
 
 from modules.ocr_tools import auto_correct_image, get_easyocr_reader, ocr_easyocr
+from modules.image_extract import extract_article_images, encode_png
 from modules.keyword_tools import (
     parse_article_structure,
     extract_keyword_groups,
@@ -18,6 +19,8 @@ from modules.text_postprocess import (
     clean_ocr_raw_text,
     refine_keywords,
     refine_keyword_groups,
+    sanitize_keyword_groups,
+    drop_venue_keywords,
 )
 from modules.search_tool import search_related_articles
 
@@ -38,6 +41,7 @@ KEYWORD_GROUP_LABELS = [
     ("times", "Thời gian"),
 ]
 
+# Nhóm "times" (ngày tháng) không giúp tìm bài nên chỉ dùng làm phương án cuối cùng để đủ 5 từ khóa
 PRIORITY_GROUP_ORDER = (
     "athletes",
     "coaches",
@@ -46,8 +50,14 @@ PRIORITY_GROUP_ORDER = (
     "sports",
     "scores",
     "results",
-    "times",
 )
+
+# Từ khóa quá chung chung (khớp với hàng nghìn bài) -> chỉ dùng khi không còn lựa chọn tốt hơn
+GENERIC_KEYWORDS = {
+    "vo dich", "thang", "thua", "chien thang", "that bai", "giai dau", "the thao", "doi tuyen",
+    "hlv", "vdv", "viet nam", "tran dau", "bat ngo", "thanh tich", "huy chuong",
+}
+_DATE_LIKE_RE = re.compile(r"^(?:ngay|thang|nam)\b|\d{1,2}\s*[/.\-]\s*\d{1,2}", re.IGNORECASE)
 
 st.set_page_config(page_title="Tìm kiếm Báo Thể Thao qua Hình ảnh", layout="wide")
 st.title("Hệ thống Tìm kiếm Tin tức Thể thao dựa trên Hình ảnh")
@@ -78,18 +88,44 @@ def _is_duplicate_kw(cand: str, chosen: list[str]) -> bool:
     return False
 
 
-def select_priority_keywords(keywords: list[str], kw_groups: dict, top_n: int = DEFAULT_NUM_KEYWORDS) -> list[str]:
+def _is_generic_kw(kw: str) -> bool:
+    return _norm_kw_key(kw) in GENERIC_KEYWORDS
+
+
+def _is_date_kw(kw: str) -> bool:
+    return bool(_DATE_LIKE_RE.search(_norm_kw_key(kw)))
+
+
+def _fallback_terms_from_text(source_text: str) -> list[str]:
+    """Phương án cuối: cụm tên riêng viết hoa, rồi các từ dài xuất hiện nhiều nhất trong văn bản."""
+    text = unicodedata.normalize("NFC", source_text or "")
+    caps = re.findall(r"[A-ZĐ][\w]+(?:\s+[A-ZĐ][\w]+){1,3}", text)
+    words = [w for w in re.findall(r"[\w]{5,}", text.lower()) if not w.isdigit()]
+    freq = sorted(set(words), key=lambda w: (-words.count(w), w))
+    return caps + freq
+
+
+def select_priority_keywords(
+    keywords: list[str],
+    kw_groups: dict,
+    top_n: int = DEFAULT_NUM_KEYWORDS,
+    source_text: str = "",
+) -> list[str]:
     """
-    Chọn tối đa 5 từ khóa trọng tâm nhất theo đúng thứ tự ưu tiên báo thể thao:
-      - Vòng 1 (Phủ đủ trụ cột nhận diện trận đấu): VĐV/HLV -> Giải đấu -> Đối thủ -> Môn/Đội tuyển -> Tỉ số/Kết quả
-      - Vòng 2 (Lấp đầy theo ưu tiên): VĐV -> HLV -> Giải đấu -> Đối thủ -> Môn/Đội -> Tỉ số -> Kết quả -> Thời gian
-      - Vòng 3 (Dự phòng): Các từ khóa sạch còn lại từ YAKE!
+    Chọn đúng top_n (mặc định 5) từ khóa trọng tâm nhất, luôn cố gắng trả về ĐỦ top_n:
+      - Vòng 1 (trụ cột nhận diện sự kiện): VĐV/HLV -> Giải đấu -> Đối thủ -> Môn/Nội dung thi đấu -> Tỉ số/Kết quả
+      - Vòng 2 (lấp đầy theo ưu tiên nhóm thực thể)
+      - Vòng 3: từ khóa sạch còn lại từ YAKE!
+      - Vòng 4 (đảm bảo đủ số lượng): từ khóa chung chung, ngày tháng, rồi cụm tên riêng/từ nổi bật trong văn bản
+    Từ khóa chung chung (vd: 'vô địch') và ngày tháng không được dùng ở vòng 1-3.
     """
     selected: list[str] = []
 
-    def _try_add(item: str) -> bool:
+    def _try_add(item: str, allow_weak: bool = False) -> bool:
         val = " ".join(str(item or "").split()).strip()
         if not val or _is_duplicate_kw(val, selected):
+            return False
+        if not allow_weak and (_is_generic_kw(val) or _is_date_kw(val)):
             return False
         selected.append(val)
         return True
@@ -126,6 +162,19 @@ def select_priority_keywords(keywords: list[str], kw_groups: dict, top_n: int = 
             break
         _try_add(kw)
 
+    # Vòng 4: Đảm bảo đủ top_n - lấy tên riêng/từ nổi bật từ văn bản gốc, cuối cùng mới nới lỏng bộ lọc chung chung/ngày tháng
+    if len(selected) < top_n:
+        for term in _fallback_terms_from_text(source_text):
+            if len(selected) >= top_n:
+                break
+            _try_add(term)
+    if len(selected) < top_n:
+        weak_pool = list(keywords or []) + [x for k in (*PRIORITY_GROUP_ORDER, "times") for x in _get(k)]
+        for kw in weak_pool:
+            if len(selected) >= top_n:
+                break
+            _try_add(kw, allow_weak=True)
+
     return selected[:top_n]
 
 
@@ -137,8 +186,8 @@ def warmup_models() -> bool:
 
 
 @st.cache_data(show_spinner=False)
-def process_uploaded_image(img_bytes: bytes, pipeline_version: str = "v6") -> dict:
-    """Xử lý trọn gói ảnh đầu vào: hiệu chỉnh ngầm -> OCR -> lọc nhiễu -> chọn 5 từ khóa ưu tiên."""
+def process_uploaded_image(img_bytes: bytes, pipeline_version: str = "v7") -> dict:
+    """Xử lý trọn gói ảnh đầu vào: hiệu chỉnh ngầm -> OCR -> tách ảnh minh họa -> lọc nhiễu -> chọn 5 từ khóa ưu tiên."""
     with tempfile.NamedTemporaryFile(delete=False, suffix=".jpg") as tmp:
         tmp.write(img_bytes)
         tmp_path = tmp.name
@@ -147,7 +196,9 @@ def process_uploaded_image(img_bytes: bytes, pipeline_version: str = "v6") -> di
         corrected_bgr, _, _ = auto_correct_image(tmp_path)
         raw_text = ocr_easyocr(tmp_path, precorrected_bgr=corrected_bgr)
         if not raw_text.strip():
-            return {"raw_text": "", "parsed": None, "keywords": [], "kw_groups": {}}
+            return {"raw_text": "", "parsed": None, "keywords": [], "kw_groups": {}, "images": []}
+
+        article_images = [encode_png(im) for im in extract_article_images(corrected_bgr)]
 
         cleaned_text, header_noise = clean_ocr_raw_text(raw_text)
         parsed = parse_article_structure(cleaned_text, fetch_url=False)
@@ -155,14 +206,14 @@ def process_uploaded_image(img_bytes: bytes, pipeline_version: str = "v6") -> di
             nl for nl in (parsed.get("noise_lines") or []) if nl not in header_noise
         ]
 
-        raw_keywords = extract_keywords_yake(cleaned_text, top_n=10, parsed=parsed)
+        raw_keywords = extract_keywords_yake(cleaned_text, top_n=15, parsed=parsed)
         raw_groups = extract_keyword_groups(cleaned_text, parsed=parsed)
 
         ref_source = (parsed.get("clean_body") or cleaned_text).strip()
-        refined_keywords = refine_keywords(raw_keywords, ref_source)
-        refined_groups = refine_keyword_groups(raw_groups, ref_source)
+        refined_keywords = drop_venue_keywords(refine_keywords(raw_keywords, ref_source), ref_source)
+        refined_groups = sanitize_keyword_groups(refine_keyword_groups(raw_groups, ref_source), ref_source)
         top_keywords = select_priority_keywords(
-            refined_keywords, refined_groups, top_n=DEFAULT_NUM_KEYWORDS
+            refined_keywords, refined_groups, top_n=DEFAULT_NUM_KEYWORDS, source_text=ref_source
         )
 
         return {
@@ -170,6 +221,7 @@ def process_uploaded_image(img_bytes: bytes, pipeline_version: str = "v6") -> di
             "parsed": parsed,
             "keywords": top_keywords,
             "kw_groups": refined_groups,
+            "images": article_images,
         }
     finally:
         if os.path.exists(tmp_path):
@@ -207,6 +259,21 @@ def _render_metadata_expander(parsed: dict) -> None:
             st.write("**Dòng nhiễu đã bỏ qua (ngày giờ in, tên báo, tác giả...):**")
             for nl in parsed["noise_lines"]:
                 st.caption(f"• {nl}")
+
+
+def _render_extracted_images(images: list) -> None:
+    st.markdown("**Hình ảnh trích xuất từ bài báo:**")
+    if not images:
+        st.caption("Không phát hiện ảnh minh họa riêng trong bài báo này.")
+        return
+    cols = st.columns(min(len(images), 2))
+    for idx, png in enumerate(images):
+        with cols[idx % len(cols)]:
+            st.image(png, width="stretch")
+            st.download_button(
+                f"Tải ảnh {idx + 1}", data=png, file_name=f"anh_trich_xuat_{idx + 1}.png",
+                mime="image/png", key=f"dl_img_{idx}",
+            )
 
 
 def _render_keyword_groups(kw_groups: dict) -> None:
@@ -251,10 +318,10 @@ if uploaded_file is not None:
 
     with col2:
         with st.spinner("Đang nhận dạng văn bản và phân tích bài báo..."):
-            data = process_uploaded_image(uploaded_file.getvalue(), pipeline_version="v6")
+            data = process_uploaded_image(uploaded_file.getvalue(), pipeline_version="v7")
 
         raw_text = data["raw_text"]
-        st.subheader("2. Văn bản trích xuất")
+        st.subheader("2. Văn bản và hình ảnh trích xuất")
 
         if not raw_text.strip():
             st.error("Không nhận dạng được chữ nào trong ảnh. Vui lòng chọn ảnh có chữ rõ hơn.")
@@ -262,6 +329,7 @@ if uploaded_file is not None:
             parsed, keywords, kw_groups = data["parsed"], data["keywords"], data["kw_groups"]
             st.text_area("Nội dung bài báo đã làm sạch:", value=parsed["clean_body"] or raw_text, height=150)
             _render_metadata_expander(parsed)
+            _render_extracted_images(data.get("images", []))
 
             st.subheader("3. Từ khóa trọng tâm")
             if not keywords:
